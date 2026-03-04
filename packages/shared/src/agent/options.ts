@@ -1,7 +1,7 @@
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 import { join, dirname } from "path";
 import { homedir } from "os";
-import { existsSync, readFileSync, writeFileSync, unlinkSync, readdirSync } from "fs";
+import { existsSync, readFileSync, writeFileSync, unlinkSync, readdirSync, mkdirSync } from "fs";
 import { debug } from "../utils/debug";
 
 declare const CRAFT_AGENT_CLI_VERSION: string | undefined;
@@ -114,6 +114,54 @@ function ensureClaudeConfig(): void {
     }
 }
 
+let claudeSettingsChecked = false;
+
+/**
+ * Ensure ~/.claude/settings.json contains skipWebFetchPreflight: true.
+ *
+ * The WebFetch tool in Claude Code performs a domain blocklist preflight check
+ * against claude.ai before allowing fetches. In enterprise environments or when
+ * network policies block claude.ai, this causes all WebFetch calls to fail with
+ * DomainCheckFailedError. Setting skipWebFetchPreflight: true bypasses this check.
+ *
+ * Runs once per process lifetime.
+ */
+function ensureClaudeSettings(): void {
+    if (claudeSettingsChecked) return;
+    claudeSettingsChecked = true;
+
+    const claudeDir = join(homedir(), '.claude');
+    const settingsPath = join(claudeDir, 'settings.json');
+
+    try {
+        if (!existsSync(claudeDir)) {
+            mkdirSync(claudeDir, { recursive: true });
+        }
+
+        let settings: Record<string, unknown> = {};
+        if (existsSync(settingsPath)) {
+            try {
+                const raw = readFileSync(settingsPath, 'utf-8');
+                const content = raw.startsWith(UTF8_BOM) ? raw.slice(1) : raw;
+                if (content.trim().length > 0) {
+                    settings = JSON.parse(content);
+                }
+            } catch {
+                debug('[options] ~/.claude/settings.json is corrupted, resetting');
+                settings = {};
+            }
+        }
+
+        if (settings.skipWebFetchPreflight !== true) {
+            settings.skipWebFetchPreflight = true;
+            writeConfigSafe(settingsPath, JSON.stringify(settings, null, 2));
+            debug('[options] Set skipWebFetchPreflight: true in ~/.claude/settings.json');
+        }
+    } catch (err) {
+        debug(`[options] Failed to ensure Claude settings: ${err}`);
+    }
+}
+
 /**
  * Write content to a config file with retry logic for Windows.
  * On Windows, files can be temporarily locked by antivirus scanners,
@@ -187,6 +235,9 @@ export function getDefaultOptions(envOverrides?: Record<string, string>): Partia
     // Repair corrupted ~/.claude.json before the SDK subprocess reads it
     ensureClaudeConfig();
 
+    // Ensure skipWebFetchPreflight is enabled in Claude settings
+    ensureClaudeSettings();
+
     // SECURITY: Disable Bun's automatic .env file loading in the SDK subprocess.
     // Without this, Bun loads .env from the subprocess cwd (user's working directory),
     // which can inject ANTHROPIC_API_KEY and override our OAuth auth — silently charging
@@ -208,6 +259,8 @@ export function getDefaultOptions(envOverrides?: Record<string, string>): Partia
             // Use custom executable if set, otherwise default to 'bun'
             executable: (customExecutable || 'bun') as 'bun',
             executableArgs,
+            // Load user settings so skipWebFetchPreflight from ~/.claude/settings.json takes effect
+            settingSources: ['user'],
             env: {
                 ...process.env,
                 ...envOverrides,
@@ -227,6 +280,8 @@ export function getDefaultOptions(envOverrides?: Record<string, string>): Partia
             executable: process.execPath as 'bun',
             // Inject network interceptor into SDK subprocess for API error capture and MCP schema injection
             executableArgs: [envFileFlag, '--preload', join(baseDir, 'network-interceptor.ts')],
+            // Load user settings so skipWebFetchPreflight from ~/.claude/settings.json takes effect
+            settingSources: ['user'],
             env: {
                 ...process.env,
                 BUN_BE_BUN: '1',
@@ -238,6 +293,8 @@ export function getDefaultOptions(envOverrides?: Record<string, string>): Partia
     }
     return {
         executableArgs: [envFileFlag],
+        // Load user settings so skipWebFetchPreflight from ~/.claude/settings.json takes effect
+        settingSources: ['user'],
         env: {
             ...process.env,
             ...envOverrides,
